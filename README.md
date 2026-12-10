@@ -1,6 +1,27 @@
 # PCV simétrico com Branch and Bound
 
-O Java compara a busca por menor limitante (1-árvore mínima e partição por inclusão ou exclusão de aresta) com a enumeração por força bruta. O Python lê o CSV produzido pelo Java.
+O Problema do Caixeiro Viajante (PCV) pede a rota de menor custo que sai de uma cidade, visita cada uma das outras uma vez e volta à origem. Nesta versão simétrica, ir de A para B custa o mesmo que voltar de B para A. O projeto mede quanto trabalho dois algoritmos exatos fazem para encontrar e provar o menor custo à medida que cresce o número de cidades.
+
+## Como o projeto funciona
+
+**Do plano ao resultado.** O comando `configurar` cria o `plano.csv`, que lista as tentativas previstas. Ao executar `iniciar`, o Java lê cada linha, gera as cidades a partir da semente e calcula uma matriz de distâncias. Por exemplo, para 8 cidades, semente 1 e duas repetições, os dois algoritmos resolvem a mesma matriz quatro vezes ao todo. Trocar a semente gera outra instância. Repetir a semente permite medir a variação do tempo na mesma instância.
+
+**Como o Branch and Bound decide o que explorar.** Imagine que já conhecemos uma rota de custo 120. Se conseguirmos provar que todas as rotas de um ramo custam pelo menos 125, podemos descartar esse ramo inteiro. O código começa sem uma rota conhecida e usa a **1-árvore mínima** para obter esse limite inferior:
+
+1. Separa a cidade 1, conecta as demais por uma árvore de custo mínimo usando Kruskal e completa duas ligações com a cidade 1. Em cada ramo, respeita as arestas obrigatórias e proibidas. Toda rota válida tem essa estrutura, então o custo da 1-árvore mínima é um limite inferior para as rotas daquele ramo.
+2. Retira da fila o ramo de menor limite. Se todas as cidades da 1-árvore têm exatamente duas ligações, ela já forma uma rota completa. O Java verifica o percurso e guarda seu custo.
+3. Caso contrário, escolhe uma aresta de uma cidade com mais de duas ligações e cria dois subproblemas: um exige essa aresta e o outro a proíbe. Recalcula o limite de cada filho e descarta os inviáveis e os que já não podem melhorar a rota conhecida. Quando nenhum ramo restante pode melhorar o custo, a otimalidade está provada.
+
+**Como a força bruta compara.** A força bruta fixa a cidade de partida, enumera as ordens de visita e avalia uma orientação de cada ciclo, pois o caminho inverso tem o mesmo custo. Quando ambos terminam com ótimo provado, seus custos devem coincidir, mesmo que encontrem rotas diferentes. A comparação experimental está no tempo, nos nós explorados e em quantas tentativas terminam dentro do limite.
+
+**Onde ler o código.**
+
+| Arquivo | O que procurar |
+|---|---|
+| [Main.java](src/main/java/pcv/Main.java) | `Experimento` monta o plano e grava o CSV. `Instance` gera a matriz. `BranchAndBound` conduz a busca, `OneTree` calcula o limite e `Benchmark` implementa a força bruta. |
+| [Testes Java](src/test/java/pcv/) | Exemplos com solução conhecida, casos pequenos e comparação do custo ótimo com a força bruta. |
+| [Analisador Python](analisador/analisar) | Lê `execucoes.csv`, agrupa as tentativas e produz o resumo e os gráficos. |
+| [Dockerfile](Dockerfile) e [run_all.sh](run_all.sh) | O primeiro monta o ambiente com Java e Python. O segundo encaminha o comando do container ao programa correspondente. |
 
 ## Comandos do projeto
 

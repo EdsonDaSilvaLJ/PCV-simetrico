@@ -61,7 +61,9 @@ Para salvar ou alterar a configuração, execute o comando abaixo. Os valores mo
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/resultados:/app/resultados" pcv-bb configurar --sementes 5 --repeticoes 2 --forca-bruta sim --timeout-branch 0 --timeout-brute 10800
 ```
 
-O comando gera `resultados/plano.csv`, com uma linha por tentativa. Use `--forca-bruta nao` para executar apenas Branch and Bound. Os dois timeouts são independentes, em segundos por tentativa. Zero desativa o respectivo limite.
+O comando gera `resultados/plano.csv`, com uma linha por tentativa. Use `--forca-bruta nao` para executar apenas Branch and Bound. Os dois timeouts são independentes, em segundos por tentativa. Zero desativa o respectivo limite. Com os padrões, o plano contém 1.200 tentativas: 60 tamanhos até 200 cidades × 5 sementes × 2 repetições × 2 algoritmos. Para atualizar um plano gerado pela versão anterior, reconstrua a imagem e rode `configurar` novamente antes de `iniciar`.
+
+Na primeira tentativa com `TIMEOUT`, `OOM` (memória esgotada) ou `ERRO` de execução do algoritmo, o Java grava a linha no CSV e suspende esse algoritmo pelo restante da bateria. O outro continua nas tentativas previstas. Se ambos falharem, a bateria termina. O CSV e os gráficos contabilizam somente tentativas efetivamente executadas.
 
 ### 4. Iniciar a bateria e acompanhar o progresso
 
@@ -119,7 +121,7 @@ Fora do Docker, com as dependências de `analisador/requirements.txt` instaladas
 
 - Tamanhos de 0 a 20 com passo 1, de 22 a 30 com passo 2 e de 35 a 200 com passo 5. Para 0 e 1 cidade o custo é zero. Para 2 cidades o custo inclui ida e volta.
 - Para cada tamanho e semente (de 1 até o total configurado), o Java sorteia coordenadas e arredonda as distâncias euclidianas para inteiros. Todas as repetições e ambos os algoritmos usam a mesma matriz.
-- Para cada repetição, executa primeiro Branch and Bound, depois força bruta se habilitada e o tamanho for até 50. A enumeração fixa a origem e avalia apenas uma orientação de cada ciclo. Um timeout registra a melhor rota encontrada até então e libera a tentativa seguinte. O limite é verificado durante a busca.
+- Para cada repetição, executa primeiro Branch and Bound, depois força bruta se habilitada e ainda ativa. A enumeração fixa a origem e avalia apenas uma orientação de cada ciclo. Um timeout preserva a melhor rota encontrada até então, quando disponível. O limite é verificado durante a busca.
 - Uma thread dedicada grava e descarrega cada linha do CSV enquanto a próxima tentativa calcula. O CSV inclui identificação, limite de tempo, status, custo, rota, duração, contagem de nós e métricas de busca. Nos resultados parciais um custo preenchido indica uma rota encontrada, cuja otimalidade ainda não foi provada.
 - Os nós explorados pela força bruta são chamadas da enumeração. No Branch and Bound são subproblemas retirados da fila e expandidos. A coluna de memória mede uso amostrado do heap da JVM.
 - O analisador cria a pasta `analise` ao lado do CSV com resumo por tamanho e algoritmo, médias das execuções concluídas e três gráficos em escala linear (tempo, nós explorados e quantidade concluída). Onde ambos foram executados, as curvas de tempo e nós comparam as tentativas pareadas que ambos concluíram. Os timeouts entram na contagem do resumo.

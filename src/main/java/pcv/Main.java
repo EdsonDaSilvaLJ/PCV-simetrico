@@ -386,7 +386,7 @@ final class Experimento {
                     for (int rep=1; rep<=repeticoes; rep++) {
                         String prefixo = n+","+s+","+rep+",";
                         out.write(prefixo+BRANCH+","+branch); out.newLine();
-                        if (fb.equals("sim") && n<=50) {
+                        if (fb.equals("sim")) {
                             out.write(prefixo+BRUTE+","+brute); out.newLine();
                         }
                     }
@@ -409,21 +409,31 @@ final class Experimento {
             try {
                 Instance g = null;
                 int ultimaSemente = -1;
+                Set<String> suspensos = new HashSet<>();
                 String linha;
                 while ((linha=in.readLine())!=null) {
                     String[] campos = linha.split(",");
+                    String algoritmo = campos[3];
+                    if (suspensos.contains(algoritmo)) continue;
                     int n = Integer.parseInt(campos[0]), s = Integer.parseInt(campos[1]);
                     int segundos = Integer.parseInt(campos[4]);
                     if (g==null || g.n!=n || s!=ultimaSemente) {
                         g = Instance.generate(n,s).graph();
                         ultimaSemente = s;
                     }
-                    boolean bb = campos[3].equals(BRANCH);
-                    Result r = switch (campos[3]) {
-                        case BRANCH -> new BranchAndBound().solve(g,segundos);
-                        case BRUTE -> Benchmark.executar(g,segundos);
-                        default -> throw new IOException("Algoritmo desconhecido: "+campos[3]);
-                    };
+                    boolean bb = algoritmo.equals(BRANCH);
+                    if (!bb && !algoritmo.equals(BRUTE))
+                        throw new IOException("Algoritmo desconhecido: "+algoritmo);
+                    Result r;
+                    long inicio = System.nanoTime();
+                    try {
+                        r = bb ? new BranchAndBound().solve(g,segundos) : Benchmark.executar(g,segundos);
+                    } catch (RuntimeException | OutOfMemoryError erro) {
+                        r = new Result();
+                        r.status = erro instanceof OutOfMemoryError ? "OOM" : "ERRO";
+                        r.timeMs = (System.nanoTime()-inicio)/1e6;
+                        System.err.println(algoritmo+": "+erro);
+                    }
                     String registro = String.join(",",linha,r.status,""+r.timeMs,
                         r.tour==null?"":""+r.bestCost,r.route(),""+r.explored,""+r.tours,
                         r.tour==null?"":""+r.firstMs,bb && n>=3?""+r.rootLb:"",
@@ -434,6 +444,13 @@ final class Experimento {
                     gravacao = escritor.submit(() -> {
                         out.write(registro); out.newLine(); out.flush(); return null;
                     });
+                    if (!Set.of("OPT","TRIVIAL").contains(r.status)) {
+                        gravacao.get();
+                        suspensos.add(algoritmo);
+                        System.out.printf("%s suspenso nesta bateria após %s (n=%d, semente=%d).%n",
+                            algoritmo,r.status,n,s);
+                        if (suspensos.size()==2) break;
+                    }
                 }
             } finally {
                 escritor.shutdown();

@@ -12,7 +12,7 @@ O Java compara a busca por menor limitante (1-árvore mínima e partição por i
 
 ## Executar com Docker
 
-Em um terminal Linux ou WSL, baixe o projeto:
+Você precisa de Git e Docker em um terminal Linux ou WSL, com o serviço Docker em execução. A imagem já inclui Java, Python e as dependências do analisador. Para baixar o projeto:
 
 ```sh
 git clone https://github.com/EdsonDaSilvaLJ/PCV-simetrico.git
@@ -25,6 +25,26 @@ Na pasta do Dockerfile, construa a imagem e crie o diretório que guardará a co
 docker build -t pcv-bb .
 mkdir -p resultados
 ```
+
+### Primeiro teste: gerar gráficos com 8 cidades
+
+Após construir a imagem, copie o bloco inteiro no mesmo terminal. Ele cria uma pasta temporária dentro de `resultados/`, prepara apenas duas tentativas (mesma semente, uma por algoritmo) e usa o CSV gerado para criar os gráficos.
+
+```sh
+teste=$(mktemp -d "$PWD/resultados/teste-XXXXXX")
+pcv_teste() {
+  docker run --rm --user "$(id -u):$(id -g)" -v "$teste:/app/resultados" pcv-bb "$@"
+}
+pcv_teste configurar --sementes 1 --repeticoes 1
+awk -F, 'NR == 1 || $1 == 8' "$teste/plano.csv" > "$teste/plano-8.csv"
+mv "$teste/plano-8.csv" "$teste/plano.csv"
+pcv_teste iniciar
+csv=$(find "$teste" -name execucoes.csv -print -quit)
+pcv_teste python3 analisador/analisar "resultados/${csv#"$teste"/}"
+ls "$(dirname "$csv")/analise"
+```
+
+Ao final, abra a pasta `analise/` indicada pelo último comando do analisador, dentro da bateria de teste. Ela contém `resumo.csv`, `tempo_ms.png`, `nos_explorados.png` e `concluidas.png`. Com apenas um tamanho, o gráfico mostra um ponto por algoritmo. Para obter as curvas por tamanho, siga os passos abaixo com a configuração do experimento completo (900 tentativas por padrão).
 
 ### Configurar o experimento
 

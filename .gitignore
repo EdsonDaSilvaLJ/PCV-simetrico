@@ -1,0 +1,5 @@
+.venv/
+target/
+resultados/
+__pycache__/
+*.pyc

@@ -1,0 +1,10 @@
+results/
+figures/
+out/
+target/
+.venv/
+.git/
+**/__pycache__/
+RESULTS_SUMMARY.md
+smoke/
+resultados/

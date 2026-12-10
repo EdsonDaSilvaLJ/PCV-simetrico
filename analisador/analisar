@@ -1,0 +1,52 @@
+"""Analisa o CSV produzido pelo comando iniciar."""
+import argparse
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import pandas as pd
+
+
+def analisar(caminho):
+    dados = pd.read_csv(caminho)
+    if dados.empty:
+        raise SystemExit("O CSV ainda não contém execuções.")
+    pasta = caminho.parent / "analise"
+    pasta.mkdir(exist_ok=True)
+    chaves = ["cidades", "algoritmo"]
+    completas = dados.status.isin(["OPT", "TRIVIAL"])
+    resumo = dados.assign(concluida=completas, timeout=dados.status.eq("TIMEOUT")).groupby(chaves).agg(
+        tentativas=("status", "size"), concluidas=("concluida", "sum"), timeouts=("timeout", "sum"))
+    medias = dados[completas].groupby(chaves)[["tempo_ms", "nos_explorados"]].mean()
+    resumo.join(medias).to_csv(pasta / "resumo.csv")
+
+    # Nos tamanhos com os dois algoritmos, use os mesmos pares concluídos nas duas curvas.
+    pares = ["cidades", "semente", "repeticao"]
+    comparadas = dados[completas].copy()
+    tamanhos_pareados = dados.loc[dados.algoritmo.eq("brute"), "cidades"].unique()
+    dupla = comparadas.groupby(pares).algoritmo.transform("nunique").eq(2)
+    comparadas = comparadas[dupla | ~comparadas.cidades.isin(tamanhos_pareados)]
+    curvas = comparadas.groupby(chaves)[["tempo_ms", "nos_explorados"]].mean()
+    for tabela, coluna, legenda in [
+        (curvas, "tempo_ms", "Tempo médio (ms)"),
+        (curvas, "nos_explorados", "Nós explorados em média"),
+        (resumo, "concluidas", "Execuções concluídas"),
+    ]:
+        fig, ax = plt.subplots(figsize=(9, 5))
+        for algoritmo, grupo in tabela.reset_index().groupby("algoritmo"):
+            ax.plot(grupo.cidades, grupo[coluna], marker=".", label=algoritmo)
+        ax.set(xlabel="Número de cidades", ylabel=legenda)
+        if ax.lines:
+            ax.legend()
+        ax.grid(alpha=0.25)
+        fig.tight_layout()
+        fig.savefig(pasta / f"{coluna}.png", dpi=160)
+        plt.close(fig)
+    print(f"Resumo e gráficos em {pasta}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("csv", type=Path)
+    analisar(parser.parse_args().csv)

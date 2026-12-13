@@ -88,6 +88,23 @@ ls "$(dirname "$csv")/analise"
 
 Fora do Docker, com as dependências de `analisador/requirements.txt` instaladas, use `python3 analisador/analisar caminho/do/execucoes.csv`.
 
+## Repetir apenas o caso de 24 cidades
+
+Na pasta do projeto, rode o bloco abaixo para reconstruir a imagem e testar a semente 1, repetição 1, somente com Branch and Bound e sem timeout. Uma pasta exclusiva preserva o plano e os CSVs anteriores.
+
+```sh
+docker build -t pcv-bb . &&
+mkdir -p resultados &&
+caso=$(mktemp -d "$PWD/resultados/teste24-XXXXXX") &&
+printf '%s\n' 'cidades,semente,repeticao,algoritmo,timeout_segundos' '24,1,1,branch,0' > "$caso/plano.csv" &&
+docker run --rm --memory=1g -e JAVA_TOOL_OPTIONS=-Xmx256m --user "$(id -u):$(id -g)" -v "$caso:/app/resultados" pcv-bb iniciar &&
+cat "$caso"/bateria-*/execucoes.csv
+```
+
+Confira as colunas `status` e `custo`. O resultado esperado é `OPT` e `4285`. O tempo varia conforme a máquina.
+
+A fila usa um orçamento estimado de 20% do heap Java, limitado a 128 MiB. Ao atingir esse orçamento, transfere blocos ordenados para arquivos temporários em disco. A busca escolhe o menor limitante global e desempata pela ordem de criação. Os arquivos são descartados ao fechar a fila. A troca reduz o consumo de RAM e pode aumentar o tempo de execução. Mantenha espaço disponível no diretório temporário do Java (por padrão, `/tmp` no container). Se o espaço livre cair abaixo de 512 MiB durante as verificações de escrita, a tentativa termina com `ERRO`.
+
 ## Comandos do projeto
 
 | Comando | O que faz | Exemplo de argumentos após o nome da imagem |
@@ -125,3 +142,19 @@ Fora do Docker, com as dependências de `analisador/requirements.txt` instaladas
 - Uma thread dedicada grava e descarrega cada linha do CSV enquanto a próxima tentativa calcula. O CSV inclui identificação, limite de tempo, status, custo, rota, duração, contagem de nós e métricas de busca. Nos resultados parciais um custo preenchido indica uma rota encontrada, cuja otimalidade ainda não foi provada.
 - Os nós explorados pela força bruta são chamadas da enumeração. No Branch and Bound são subproblemas retirados da fila e expandidos. A coluna de memória mede uso amostrado do heap da JVM.
 - O analisador cria a pasta `analise` ao lado do CSV com resumo por tamanho e algoritmo, médias das execuções concluídas e três gráficos em escala linear (tempo, nós explorados e quantidade concluída). Onde ambos foram executados, as curvas de tempo e nós comparam as tentativas pareadas que ambos concluíram. Os timeouts entram na contagem do resumo.
+
+## Testar 100 cidades com Held–Karp
+
+Depois de construir a imagem com `docker build -t pcv-bb .`, rode o bloco na raiz do projeto. Ele cria um plano separado para a semente 1 com uma repetição e timeout de 30 segundos. O custo ótimo esperado é 8083.
+
+```sh
+mkdir -p resultados
+teste=$(mktemp -d "$PWD/resultados/hk-XXXXXX")
+printf '%s\n' 'cidades,semente,repeticao,algoritmo,timeout_segundos' '100,1,1,branch,30' > "$teste/plano.csv"
+docker run --rm --user "$(id -u):$(id -g)" -e JAVA_TOOL_OPTIONS="-Xmx256m -Dpcv.heldKarp=true" -v "$teste:/app/resultados" pcv-bb iniciar
+cat "$teste"/bateria-*/execucoes.csv
+```
+
+A opção `-Dpcv.heldKarp=true` ativa a variante experimental para as linhas `branch` do plano. O CSV identifica esses resultados como `branch_hk`. Para usar o método padrão com fila em disco, omita a opção.
+
+A variante usa Prim para calcular a 1-árvore com preços ajustados por subgradientes. Mantém a partição por inclusão e exclusão de arestas e a seleção pelo menor limite. A fila dessa variante fica em memória. Cada nó pode exigir vários cálculos de 1-árvore e a busca pode provar o ótimo já na raiz. Veja [Held e Karp (1970)](https://doi.org/10.1287/opre.18.6.1138).

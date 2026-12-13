@@ -31,14 +31,14 @@ final class BranchAndBound {
         BitSet empty = new BitSet();
         OneTree root = OneTree.minimum(g, empty, empty);
         r.rootLb = root.cost;
-        PriorityQueue<Pending> queue = new PriorityQueue<>();
-        queue.add(new Pending(r.created++, 0, root.cost, null, chooseEdge(root, empty)));
+        long budget = Math.min(128L << 20, Runtime.getRuntime().maxMemory() / 5);
         BitSet included = new BitSet();
         BitSet excluded = new BitSet();
         r.maxQueue = 1;
         r.sampleHeap();
-        try {
-            while (!queue.isEmpty()) {
+        try (SearchQueue queue = new SearchQueue(g.edges, budget)) {
+            queue.add(new Pending(r.created++, root.cost, new short[0], chooseEdge(root, empty)));
+            while (queue.size() > 0) {
                 r.finalGlobalLb=queue.element().bound();
                 if (r.expirou(segundos)) { r.status="TIMEOUT"; break; }
                 Pending p = queue.remove();
@@ -52,9 +52,9 @@ final class BranchAndBound {
                 // Reconstrói as restrições em dois vetores reutilizados por toda a busca.
                 included.clear();
                 excluded.clear();
-                for (Decision step = p.path(); step != null; step = step.parent()) {
-                    BitSet target = step.required() ? included : excluded;
-                    target.set(step.edgeId());
+                for (short step : p.path()) {
+                    BitSet target = step > 0 ? included : excluded;
+                    target.set(Math.abs(step) - 1);
                 }
                 Edge decision = p.nextEdge();
                 // Uma 1-árvore conexa com grau dois em todas as cidades já forma uma rota.
@@ -70,15 +70,16 @@ final class BranchAndBound {
                     BitSet changed = required ? included : excluded;
                     changed.set(decision.id());
                     long id = r.created++;
-                    int depth = p.depth()+1;
+                    int depth = p.path().length + 1;
                     r.maxDepth = Math.max(r.maxDepth, depth);
                     // Cada filho recebe seu próprio limite. Só entram na fila os ramos viáveis que podem melhorar a rota.
                     OneTree child = OneTree.minimum(g, included, excluded);
                     if (child == null) r.infeasible++;
                     else if (child.cost >= r.bestCost) r.prunedBound++;
                     else {
-                        Decision path = new Decision(p.path(), decision.id(), required);
-                        queue.add(new Pending(id, depth, child.cost, path, chooseEdge(child, included)));
+                        short[] path = Arrays.copyOf(p.path(), depth);
+                        path[depth-1] = (short) ((decision.id()+1) * (required ? 1 : -1));
+                        queue.add(new Pending(id, child.cost, path, chooseEdge(child, included)));
                     }
                     changed.clear(decision.id());
                 }
@@ -87,6 +88,9 @@ final class BranchAndBound {
                     r.sampleHeap();
                 }
             }
+        } catch (IOException error) {
+            r.status = "ERRO";
+            System.err.println("Falha no arquivo temporário da fila: " + error);
         } catch (OutOfMemoryError error) {
             // O pai em expansão ainda cobre qualquer filho que faltou inserir.
             r.status="OOM";
@@ -94,11 +98,10 @@ final class BranchAndBound {
         if (r.status==null) { r.status="OPT"; r.finalGlobalLb=r.bestCost; }
         r.timeMs=r.elapsed();
         r.sampleHeap();
-        queue.clear();
         return r;
     }
 
-    private static int[] checkedTour(Instance g, OneTree tree) {
+    static int[] checkedTour(Instance g, OneTree tree) {
         int[][] adjacent = new int[g.n+1][2];
         int[] count = new int[g.n+1];
         for (Edge e : tree.edges) {
@@ -127,7 +130,7 @@ final class BranchAndBound {
         return chooseEdge(node.tree(), node.included());
     }
 
-    private static Edge chooseEdge(OneTree t, BitSet included) {
+    static Edge chooseEdge(OneTree t, BitSet included) {
         for (int i = 1; i < t.degree.length; i++) {
             if (t.degree[i] <= 2) continue;
             Edge best = null;
@@ -150,12 +153,12 @@ final class OneTree {
     long cost;
     private int count;
 
-    private OneTree(int n) {
+    OneTree(int n) {
         edges = new Edge[n];
         degree = new int[n+1];
     }
 
-    private void add(Edge e) {
+    void add(Edge e) {
         edges[count++] = e;
         degree[e.u()]++;
         degree[e.v()]++;
@@ -226,14 +229,181 @@ record Edge(int u, int v, int cost, int id) {
 
 record Node(long id, int depth, BitSet included, BitSet excluded, OneTree tree) {}
 
-// Irmãos compartilham o histórico de decisões. A fila não retém as 1-árvores.
-record Decision(Decision parent, int edgeId, boolean required) {}
-
-record Pending(long id, int depth, long bound, Decision path, Edge nextEdge)
-    implements Comparable<Pending> {
+// Para até 200 cidades há no máximo 19.900 arestas. O sinal distingue
+// inclusão de exclusão e somamos 1 para codificar também a aresta zero.
+record Pending(long id, long bound, short[] path, Edge nextEdge) implements Comparable<Pending> {
     public int compareTo(Pending other) {
         int byBound = Long.compare(bound, other.bound);
         return byBound == 0 ? Long.compare(id, other.id) : byBound;
+    }
+
+    long estimatedBytes() {
+        return 96L + 2L * path.length;
+    }
+
+    void write(DataOutputStream out) throws IOException {
+        out.writeLong(id);
+        out.writeLong(bound);
+        out.writeShort(nextEdge == null ? -1 : nextEdge.id());
+        out.writeShort(path.length);
+        for (short step : path) out.writeShort(step);
+    }
+
+    static Pending read(DataInputStream in, Edge[] edges) throws IOException {
+        long id = in.readLong();
+        long bound = in.readLong();
+        int next = in.readShort();
+        short[] path = new short[in.readUnsignedShort()];
+        for (int i = 0; i < path.length; i++) path[i] = in.readShort();
+        return new Pending(id, bound, path, next < 0 ? null : edges[next]);
+    }
+}
+
+// Cada arquivo é uma fila ordenada. Para selecionar o mínimo global basta
+// comparar as cabeças desses arquivos com a cabeça da fila em memória.
+final class SearchQueue implements AutoCloseable {
+    private final PriorityQueue<Pending> memory = new PriorityQueue<>();
+    private final PriorityQueue<Run> runs = new PriorityQueue<>(Comparator.comparing(run -> run.head));
+    private final Edge[] edges;
+    private final long budget;
+    private long bytes, size;
+
+    SearchQueue(Edge[] edges, long budget) {
+        if (edges.length > Short.MAX_VALUE) throw new IllegalArgumentException("Grafo grande demais");
+        this.edges = edges;
+        this.budget = budget;
+    }
+
+    long size() { return size; }
+
+    void add(Pending node) throws IOException {
+        memory.add(node);
+        bytes += node.estimatedBytes();
+        size++;
+        if (bytes >= budget) spill();
+    }
+
+    Pending element() {
+        if (runs.isEmpty()) return memory.element();
+        Pending disk = runs.element().head;
+        return memory.isEmpty() || disk.compareTo(memory.element()) < 0 ? disk : memory.element();
+    }
+
+    Pending remove() throws IOException {
+        Pending first = element();
+        if (first == memory.peek()) {
+            memory.remove();
+            bytes -= first.estimatedBytes();
+        } else {
+            Run run = runs.remove();
+            try {
+                run.advance();
+                if (run.head == null) run.close();
+                else runs.add(run);
+            } catch (IOException error) {
+                run.close();
+                throw error;
+            }
+        }
+        size--;
+        return first;
+    }
+
+    private void spill() throws IOException {
+        // Limita também os descritores e buffers de leitura dos arquivos.
+        if (runs.size() >= 64) {
+            Run a = smallest();
+            try (a; Run b = smallest()) {
+                writeRun(a.remaining + b.remaining, out -> {
+                    while (a.head != null || b.head != null) {
+                        Run next = b.head == null || (a.head != null && a.head.compareTo(b.head) < 0) ? a : b;
+                        next.head.write(out);
+                        next.advance();
+                    }
+                });
+            }
+        }
+        writeRun(memory.size(), out -> {
+            while (!memory.isEmpty()) memory.remove().write(out);
+        });
+        bytes = 0;
+    }
+
+    private Run smallest() {
+        Run run = Collections.min(runs, Comparator.comparingLong(r -> r.remaining));
+        runs.remove(run);
+        return run;
+    }
+
+    private interface Writer {
+        void write(DataOutputStream out) throws IOException;
+    }
+
+    private void writeRun(long count, Writer writer) throws IOException {
+        Path file = Files.createTempFile("pcv-fila-", ".bin");
+        try {
+            try (var out = new DataOutputStream(new QueueOutput(file))) {
+                writer.write(out);
+            }
+            runs.add(new Run(file, count));
+        } finally {
+            Files.deleteIfExists(file);
+        }
+    }
+
+    // Reserva espaço para o CSV e para o sistema mesmo em buscas muito grandes.
+    private static final class QueueOutput extends BufferedOutputStream {
+        private final Path file;
+        private long nextCheck;
+
+        QueueOutput(Path file) throws IOException {
+            super(Files.newOutputStream(file), 65536);
+            this.file = file;
+        }
+
+        @Override public synchronized void write(byte[] data, int off, int len) throws IOException {
+            if (nextCheck <= 0) {
+                if (Files.getFileStore(file).getUsableSpace() < (512L << 20))
+                    throw new IOException("Menos de 512 MiB livres para a fila em " + file.getParent());
+                nextCheck = 16L << 20;
+            }
+            super.write(data, off, len);
+            nextCheck -= len;
+        }
+    }
+
+    private final class Run implements AutoCloseable {
+        final DataInputStream input;
+        long remaining;
+        Pending head;
+
+        Run(Path file, long count) throws IOException {
+            input = new DataInputStream(new BufferedInputStream(Files.newInputStream(file, StandardOpenOption.DELETE_ON_CLOSE)));
+            remaining = count;
+            try {
+                head = Pending.read(input, edges);
+            } catch (IOException e) {
+                close();
+                throw e;
+            }
+        }
+
+        void advance() throws IOException {
+            remaining--;
+            head = remaining == 0 ? null : Pending.read(input, edges);
+        }
+
+        public void close() throws IOException { input.close(); }
+    }
+
+    public void close() throws IOException {
+        memory.clear();
+        IOException failure = null;
+        while (!runs.isEmpty()) {
+            try { runs.remove().close(); }
+            catch (IOException e) { failure = e; }
+        }
+        if (failure != null) throw failure;
     }
 }
 
@@ -323,7 +493,8 @@ final class Result {
     int[] tour;
     long bestCost = Long.MAX_VALUE;
     long rootLb, finalGlobalLb, created, explored, prunedBound, infeasible, prunedAtEnd, tours;
-    int maxQueue, maxDepth;
+    long maxQueue;
+    int maxDepth;
 }
 
 
@@ -442,7 +613,11 @@ final class Experimento {
                     Result r;
                     long inicio = System.nanoTime();
                     try {
-                        r = bb ? new BranchAndBound().solve(g,segundos) : Benchmark.executar(g,segundos);
+                        if (!bb) r = Benchmark.executar(g,segundos);
+                        else if (Boolean.getBoolean("pcv.heldKarp")) {
+                            linha = linha.replace(",branch,", ",branch_hk,");
+                            r = new HeldKarp(g, segundos).solve();
+                        } else r = new BranchAndBound().solve(g,segundos);
                     } catch (RuntimeException | OutOfMemoryError erro) {
                         r = new Result();
                         r.status = erro instanceof OutOfMemoryError ? "OOM" : "ERRO";
@@ -472,5 +647,183 @@ final class Experimento {
                 if (gravacao!=null) gravacao.get();
             }
         }
+    }
+}
+
+// Variante opcional: limite de Held–Karp por subgradientes, sem heurística inicial.
+// Os custos são inteiros em milésimos para manter as comparações exatas.
+final class HeldKarp {
+    private static final long SCALE = 1000;
+    private static final long INF = Long.MAX_VALUE / 4;
+    private final Instance g;
+    private final Edge[][] edge;
+    private final Result result = new Result();
+    private final int seconds;
+    private final PriorityQueue<State> queue = new PriorityQueue<>(
+        Comparator.comparingLong(State::bound).thenComparingLong(State::id));
+
+    private record State(long id, long bound, BitSet forced, BitSet banned,
+                         long[] prices, Edge split, int depth) {}
+
+    HeldKarp(Instance graph, int seconds) {
+        g = graph;
+        this.seconds = seconds;
+        edge = new Edge[g.n+1][g.n+1];
+        for (Edge e : g.edges) edge[e.u()][e.v()] = edge[e.v()][e.u()] = e;
+    }
+
+    Result solve() {
+        if (g.n <= 2) return result.trivial(g);
+        result.sampleHeap();
+        inspect(new BitSet(), new BitSet(), new long[g.n+1], 0);
+        while (!queue.isEmpty() && result.status == null) {
+            State node = queue.remove();
+            result.finalGlobalLb = Math.min(node.bound(), result.bestCost);
+            if (node.bound() >= result.bestCost) {
+                result.prunedBound++;
+                result.prunedAtEnd = queue.size();
+                break;
+            }
+            result.explored++;
+            BitSet banned = (BitSet)node.banned().clone();
+            banned.set(node.split().id());
+            inspect(node.forced(), banned, node.prices(), node.depth()+1);
+            if (result.status != null) break;
+            BitSet forced = (BitSet)node.forced().clone();
+            forced.set(node.split().id());
+            inspect(forced, node.banned(), node.prices(), node.depth()+1);
+        }
+        if (result.status == null) {
+            if (result.tour == null) throw new IllegalStateException("Busca sem rota");
+            result.status = "OPT";
+            result.finalGlobalLb = result.bestCost;
+        }
+        result.timeMs = result.elapsed();
+        result.sampleHeap();
+        return result;
+    }
+
+    private void inspect(BitSet forced, BitSet banned, long[] initial, int depth) {
+        long id = result.created++;
+        result.maxDepth = Math.max(result.maxDepth, depth);
+        int[] mandatory = new int[g.n+1];
+        for (int i=forced.nextSetBit(0); i>=0; i=forced.nextSetBit(i+1)) {
+            Edge e = g.edges[i];
+            if (++mandatory[e.u()] > 2 || ++mandatory[e.v()] > 2) {
+                result.infeasible++;
+                return;
+            }
+        }
+        long[] prices = initial.clone();
+        long[] bestPrices = prices.clone();
+        int[] previous = new int[g.n+1];
+        long best = Long.MIN_VALUE;
+        Edge split = null;
+        int iterations = depth == 0 ? 600 : 90;
+        for (int k=0; k<iterations; k++) {
+            if (result.expirou(seconds)) {
+                result.status = "TIMEOUT";
+                return;
+            }
+            OneTree tree = minimum(prices, forced, banned, mandatory);
+            if (tree == null) {
+                result.infeasible++;
+                return;
+            }
+            // Em todo ciclo os graus são 2, logo a correção total é zero.
+            long bound = tree.cost * SCALE;
+            int violations = 0;
+            for (int v=1; v<=g.n; v++) {
+                int delta = tree.degree[v]-2;
+                bound += prices[v]*delta;
+                violations += delta*delta;
+            }
+            long rounded = -Math.floorDiv(-bound, SCALE);
+            if (depth == 0) result.rootLb = result.finalGlobalLb = Math.max(result.rootLb, rounded);
+            if (rounded >= result.bestCost) {
+                result.prunedBound++;
+                return;
+            }
+            if (violations == 0) {
+                result.tour = BranchAndBound.checkedTour(g, tree);
+                result.bestCost = tree.cost;
+                if (result.tours++ == 0) result.firstMs = result.elapsed();
+                return;
+            }
+            if (bound > best) {
+                best = bound;
+                System.arraycopy(prices, 0, bestPrices, 0, prices.length);
+                split = BranchAndBound.chooseEdge(tree, forced);
+            }
+            // Passo decrescente e direção suavizada. Os filhos herdam o melhor vetor.
+            double fraction = 1.0 - (double)k / iterations;
+            long step = Math.max(1, Math.round((depth == 0 ? 20 : 5)*SCALE*fraction*fraction));
+            for (int v=2; v<=g.n; v++) {
+                int delta = tree.degree[v]-2;
+                prices[v] += step*(7L*delta+3L*previous[v])/10;
+                previous[v] = delta;
+            }
+            if ((k & 31) == 0) result.sampleHeap();
+        }
+        queue.add(new State(id, -Math.floorDiv(-best, SCALE), forced, banned, bestPrices, split, depth));
+        result.maxQueue = Math.max(result.maxQueue, queue.size());
+    }
+
+    // Prim nas cidades 2..n, seguido das duas ligações da cidade 1.
+    // As arestas obrigatórias têm prioridade e são conferidas ao final.
+    private OneTree minimum(long[] prices, BitSet forced, BitSet banned, int[] mandatory) {
+        OneTree tree = new OneTree(g.n);
+        long[] key = new long[g.n+1];
+        Arrays.fill(key, INF);
+        int[] parent = new int[g.n+1];
+        boolean[] used = new boolean[g.n+1];
+        key[2] = 0;
+        int accepted = 0;
+        for (int i=2; i<=g.n; i++) {
+            int u = 0;
+            for (int v=2; v<=g.n; v++)
+                if (!used[v] && key[v] < key[u]) u = v;
+            if (u == 0) return null;
+            used[u] = true;
+            if (parent[u] != 0) {
+                Edge e = edge[u][parent[u]];
+                if (forced.get(e.id())) accepted++;
+                tree.add(e);
+            }
+            for (int v=2; v<=g.n; v++) {
+                if (used[v]) continue;
+                long cost = weight(edge[u][v], prices, forced, banned, mandatory);
+                if (cost < key[v]) {
+                    key[v] = cost;
+                    parent[v] = u;
+                }
+            }
+        }
+        Edge first = null, second = null;
+        long low = INF, high = INF;
+        for (Edge e : g.root) {
+            long cost = weight(e, prices, forced, banned, mandatory);
+            if (cost < low) {
+                high = low;
+                second = first;
+                low = cost;
+                first = e;
+            } else if (cost < high) {
+                high = cost;
+                second = e;
+            }
+        }
+        if (second == null) return null;
+        tree.add(first);
+        tree.add(second);
+        if (forced.get(first.id())) accepted++;
+        if (forced.get(second.id())) accepted++;
+        return accepted == forced.cardinality() ? tree : null;
+    }
+
+    private long weight(Edge e, long[] prices, BitSet forced, BitSet banned, int[] mandatory) {
+        if (forced.get(e.id())) return -INF;
+        if (banned.get(e.id()) || mandatory[e.u()] == 2 || mandatory[e.v()] == 2) return INF;
+        return e.cost()*SCALE + prices[e.u()] + prices[e.v()];
     }
 }

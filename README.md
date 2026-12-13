@@ -158,3 +158,24 @@ cat "$teste"/bateria-*/execucoes.csv
 A opção `-Dpcv.heldKarp=true` ativa a variante experimental para as linhas `branch` do plano. O CSV identifica esses resultados como `branch_hk`. Para usar o método padrão com fila em disco, omita a opção.
 
 A variante usa Prim para calcular a 1-árvore com preços ajustados por subgradientes. Mantém a partição por inclusão e exclusão de arestas e a seleção pelo menor limite. A fila dessa variante fica em memória. Cada nó pode exigir vários cálculos de 1-árvore e a busca pode provar o ótimo já na raiz. Veja [Held e Karp (1970)](https://doi.org/10.1287/opre.18.6.1138).
+
+## Comparar os dois modos no mesmo plano
+
+Na pasta do projeto, reconstrua a imagem com `docker build -t pcv-bb .`.
+Os comandos abaixo usam o plano atual em `resultados/plano.csv` e criam um CSV por execução.
+
+### Kruskal com fila em disco
+
+```sh
+docker run --rm --memory=1g --user "$(id -u):$(id -g)" -e JAVA_TOOL_OPTIONS="-Xmx256m -Dpcv.heldKarp=false" -v "$PWD/resultados:/app/resultados" pcv-bb iniciar
+```
+
+### Held–Karp
+
+```sh
+docker run --rm --memory=1g --user "$(id -u):$(id -g)" -e JAVA_TOOL_OPTIONS="-Xmx256m -Dpcv.heldKarp=true" -v "$PWD/resultados:/app/resultados" pcv-bb iniciar
+```
+
+O CSV identifica os modos como `branch` e `branch_hk`. Execute um comando por vez.
+Para rodar somente Branch and Bound, gere o plano antes com `configurar --forca-bruta nao`.
+O `-Xmx` limita o heap Java. O limite do container também abrange a memória usada fora do heap.

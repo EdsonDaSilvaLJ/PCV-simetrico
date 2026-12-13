@@ -31,41 +31,44 @@ final class BranchAndBound {
         BitSet empty = new BitSet();
         OneTree root = OneTree.minimum(g, empty, empty);
         r.rootLb = root.cost;
-        PriorityQueue<Node> queue = new PriorityQueue<>();
-        queue.add(new Node(r.created++, 0, empty, empty, root));
+        PriorityQueue<Pending> queue = new PriorityQueue<>();
+        queue.add(new Pending(r.created++, 0, root.cost, null, chooseEdge(root, empty)));
+        BitSet included = new BitSet();
+        BitSet excluded = new BitSet();
         r.maxQueue = 1;
         r.sampleHeap();
         try {
             while (!queue.isEmpty()) {
-                r.finalGlobalLb=queue.element().tree().cost;
+                r.finalGlobalLb=queue.element().bound();
                 if (r.expirou(segundos)) { r.status="TIMEOUT"; break; }
-                Node p = queue.remove();
+                Pending p = queue.remove();
                 // A fila devolve o menor limite. Se ele já alcançou a melhor rota, podemos encerrar toda a fila.
-                if (p.tree().cost >= r.bestCost) {
+                if (p.bound() >= r.bestCost) {
                     r.prunedBound++;
                     r.prunedAtEnd = queue.size();
                     break;
                 }
                 r.explored++;
-                Edge decision = chooseEdge(p);
+                // Reconstrói as restrições em dois vetores reutilizados por toda a busca.
+                included.clear();
+                excluded.clear();
+                for (Decision step = p.path(); step != null; step = step.parent()) {
+                    BitSet target = step.required() ? included : excluded;
+                    target.set(step.edgeId());
+                }
+                Edge decision = p.nextEdge();
                 // Uma 1-árvore conexa com grau dois em todas as cidades já forma uma rota.
                 if (decision == null) {
-                    r.tour = checkedTour(g, p.tree());
-                    r.bestCost = p.tree().cost;
+                    r.tour = checkedTour(g, OneTree.minimum(g, included, excluded));
+                    r.bestCost = p.bound();
                     r.tours++;
                     r.firstMs=r.elapsed();
                     continue;
                 }
-                // BitSets publicados na fila são imutáveis; só copiamos o lado alterado.
                 for (int side = 0; side < 2; side++) {
-                    BitSet included = p.included(), excluded = p.excluded();
-                    if (side == 0) {
-                        excluded = (BitSet)excluded.clone();
-                        excluded.set(decision.id());
-                    } else {
-                        included = (BitSet)included.clone();
-                        included.set(decision.id());
-                    }
+                    boolean required = side == 1;
+                    BitSet changed = required ? included : excluded;
+                    changed.set(decision.id());
                     long id = r.created++;
                     int depth = p.depth()+1;
                     r.maxDepth = Math.max(r.maxDepth, depth);
@@ -73,7 +76,11 @@ final class BranchAndBound {
                     OneTree child = OneTree.minimum(g, included, excluded);
                     if (child == null) r.infeasible++;
                     else if (child.cost >= r.bestCost) r.prunedBound++;
-                    else queue.add(new Node(id, depth, included, excluded, child));
+                    else {
+                        Decision path = new Decision(p.path(), decision.id(), required);
+                        queue.add(new Pending(id, depth, child.cost, path, chooseEdge(child, included)));
+                    }
+                    changed.clear(decision.id());
                 }
                 r.maxQueue = Math.max(r.maxQueue, queue.size());
                 if (r.explored % 1000 == 0) {
@@ -117,12 +124,15 @@ final class BranchAndBound {
 
     /** Retorna null se todos os vértices têm grau dois. */
     static Edge chooseEdge(Node node) {
-        OneTree t = node.tree();
+        return chooseEdge(node.tree(), node.included());
+    }
+
+    private static Edge chooseEdge(OneTree t, BitSet included) {
         for (int i = 1; i < t.degree.length; i++) {
             if (t.degree[i] <= 2) continue;
             Edge best = null;
             for (Edge e : t.edges) {
-                if (!e.touches(i) || node.included().get(e.id())) continue;
+                if (!e.touches(i) || included.get(e.id())) continue;
                 if (best == null || e.cost() > best.cost() ||
                     (e.cost() == best.cost() && e.other(i) < best.other(i))) best = e;
             }
@@ -214,10 +224,15 @@ record Edge(int u, int v, int cost, int id) {
     }
 }
 
-record Node(long id, int depth, BitSet included, BitSet excluded, OneTree tree)
-    implements Comparable<Node> {
-    public int compareTo(Node other) {
-        int byBound = Long.compare(tree.cost, other.tree.cost);
+record Node(long id, int depth, BitSet included, BitSet excluded, OneTree tree) {}
+
+// Irmãos compartilham o histórico de decisões. A fila não retém as 1-árvores.
+record Decision(Decision parent, int edgeId, boolean required) {}
+
+record Pending(long id, int depth, long bound, Decision path, Edge nextEdge)
+    implements Comparable<Pending> {
+    public int compareTo(Pending other) {
+        int byBound = Long.compare(bound, other.bound);
         return byBound == 0 ? Long.compare(id, other.id) : byBound;
     }
 }

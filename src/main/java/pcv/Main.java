@@ -31,14 +31,14 @@ final class BranchAndBound {
         BitSet empty = new BitSet();
         OneTree root = OneTree.minimum(g, empty, empty);
         r.rootLb = root.cost;
-        long budget = Math.min(128L << 20, Runtime.getRuntime().maxMemory() / 5);
+        PriorityQueue<Pending> queue = new PriorityQueue<>();
+        queue.add(new Pending(r.created++, 0, root.cost, null, chooseEdge(root, empty)));
         BitSet included = new BitSet();
         BitSet excluded = new BitSet();
         r.maxQueue = 1;
         r.sampleHeap();
-        try (SearchQueue queue = new SearchQueue(g.edges, budget)) {
-            queue.add(new Pending(r.created++, root.cost, new short[0], chooseEdge(root, empty)));
-            while (queue.size() > 0) {
+        try {
+            while (!queue.isEmpty()) {
                 r.finalGlobalLb=queue.element().bound();
                 if (r.expirou(segundos)) { r.status="TIMEOUT"; break; }
                 Pending p = queue.remove();
@@ -52,9 +52,9 @@ final class BranchAndBound {
                 // Reconstrói as restrições em dois vetores reutilizados por toda a busca.
                 included.clear();
                 excluded.clear();
-                for (short step : p.path()) {
-                    BitSet target = step > 0 ? included : excluded;
-                    target.set(Math.abs(step) - 1);
+                for (Decision step = p.path(); step != null; step = step.parent()) {
+                    BitSet target = step.required() ? included : excluded;
+                    target.set(step.edgeId());
                 }
                 Edge decision = p.nextEdge();
                 // Uma 1-árvore conexa com grau dois em todas as cidades já forma uma rota.
@@ -70,16 +70,15 @@ final class BranchAndBound {
                     BitSet changed = required ? included : excluded;
                     changed.set(decision.id());
                     long id = r.created++;
-                    int depth = p.path().length + 1;
+                    int depth = p.depth()+1;
                     r.maxDepth = Math.max(r.maxDepth, depth);
                     // Cada filho recebe seu próprio limite. Só entram na fila os ramos viáveis que podem melhorar a rota.
                     OneTree child = OneTree.minimum(g, included, excluded);
                     if (child == null) r.infeasible++;
                     else if (child.cost >= r.bestCost) r.prunedBound++;
                     else {
-                        short[] path = Arrays.copyOf(p.path(), depth);
-                        path[depth-1] = (short) ((decision.id()+1) * (required ? 1 : -1));
-                        queue.add(new Pending(id, child.cost, path, chooseEdge(child, included)));
+                        Decision path = new Decision(p.path(), decision.id(), required);
+                        queue.add(new Pending(id, depth, child.cost, path, chooseEdge(child, included)));
                     }
                     changed.clear(decision.id());
                 }
@@ -88,9 +87,6 @@ final class BranchAndBound {
                     r.sampleHeap();
                 }
             }
-        } catch (IOException error) {
-            r.status = "ERRO";
-            System.err.println("Falha no arquivo temporário da fila: " + error);
         } catch (OutOfMemoryError error) {
             // O pai em expansão ainda cobre qualquer filho que faltou inserir.
             r.status="OOM";
@@ -98,6 +94,7 @@ final class BranchAndBound {
         if (r.status==null) { r.status="OPT"; r.finalGlobalLb=r.bestCost; }
         r.timeMs=r.elapsed();
         r.sampleHeap();
+        queue.clear();
         return r;
     }
 
@@ -229,181 +226,14 @@ record Edge(int u, int v, int cost, int id) {
 
 record Node(long id, int depth, BitSet included, BitSet excluded, OneTree tree) {}
 
-// Para até 200 cidades há no máximo 19.900 arestas. O sinal distingue
-// inclusão de exclusão e somamos 1 para codificar também a aresta zero.
-record Pending(long id, long bound, short[] path, Edge nextEdge) implements Comparable<Pending> {
+// Irmãos compartilham o histórico de decisões. A fila não retém as 1-árvores.
+record Decision(Decision parent, int edgeId, boolean required) {}
+
+record Pending(long id, int depth, long bound, Decision path, Edge nextEdge)
+    implements Comparable<Pending> {
     public int compareTo(Pending other) {
         int byBound = Long.compare(bound, other.bound);
         return byBound == 0 ? Long.compare(id, other.id) : byBound;
-    }
-
-    long estimatedBytes() {
-        return 96L + 2L * path.length;
-    }
-
-    void write(DataOutputStream out) throws IOException {
-        out.writeLong(id);
-        out.writeLong(bound);
-        out.writeShort(nextEdge == null ? -1 : nextEdge.id());
-        out.writeShort(path.length);
-        for (short step : path) out.writeShort(step);
-    }
-
-    static Pending read(DataInputStream in, Edge[] edges) throws IOException {
-        long id = in.readLong();
-        long bound = in.readLong();
-        int next = in.readShort();
-        short[] path = new short[in.readUnsignedShort()];
-        for (int i = 0; i < path.length; i++) path[i] = in.readShort();
-        return new Pending(id, bound, path, next < 0 ? null : edges[next]);
-    }
-}
-
-// Cada arquivo é uma fila ordenada. Para selecionar o mínimo global basta
-// comparar as cabeças desses arquivos com a cabeça da fila em memória.
-final class SearchQueue implements AutoCloseable {
-    private final PriorityQueue<Pending> memory = new PriorityQueue<>();
-    private final PriorityQueue<Run> runs = new PriorityQueue<>(Comparator.comparing(run -> run.head));
-    private final Edge[] edges;
-    private final long budget;
-    private long bytes, size;
-
-    SearchQueue(Edge[] edges, long budget) {
-        if (edges.length > Short.MAX_VALUE) throw new IllegalArgumentException("Grafo grande demais");
-        this.edges = edges;
-        this.budget = budget;
-    }
-
-    long size() { return size; }
-
-    void add(Pending node) throws IOException {
-        memory.add(node);
-        bytes += node.estimatedBytes();
-        size++;
-        if (bytes >= budget) spill();
-    }
-
-    Pending element() {
-        if (runs.isEmpty()) return memory.element();
-        Pending disk = runs.element().head;
-        return memory.isEmpty() || disk.compareTo(memory.element()) < 0 ? disk : memory.element();
-    }
-
-    Pending remove() throws IOException {
-        Pending first = element();
-        if (first == memory.peek()) {
-            memory.remove();
-            bytes -= first.estimatedBytes();
-        } else {
-            Run run = runs.remove();
-            try {
-                run.advance();
-                if (run.head == null) run.close();
-                else runs.add(run);
-            } catch (IOException error) {
-                run.close();
-                throw error;
-            }
-        }
-        size--;
-        return first;
-    }
-
-    private void spill() throws IOException {
-        // Limita também os descritores e buffers de leitura dos arquivos.
-        if (runs.size() >= 64) {
-            Run a = smallest();
-            try (a; Run b = smallest()) {
-                writeRun(a.remaining + b.remaining, out -> {
-                    while (a.head != null || b.head != null) {
-                        Run next = b.head == null || (a.head != null && a.head.compareTo(b.head) < 0) ? a : b;
-                        next.head.write(out);
-                        next.advance();
-                    }
-                });
-            }
-        }
-        writeRun(memory.size(), out -> {
-            while (!memory.isEmpty()) memory.remove().write(out);
-        });
-        bytes = 0;
-    }
-
-    private Run smallest() {
-        Run run = Collections.min(runs, Comparator.comparingLong(r -> r.remaining));
-        runs.remove(run);
-        return run;
-    }
-
-    private interface Writer {
-        void write(DataOutputStream out) throws IOException;
-    }
-
-    private void writeRun(long count, Writer writer) throws IOException {
-        Path file = Files.createTempFile("pcv-fila-", ".bin");
-        try {
-            try (var out = new DataOutputStream(new QueueOutput(file))) {
-                writer.write(out);
-            }
-            runs.add(new Run(file, count));
-        } finally {
-            Files.deleteIfExists(file);
-        }
-    }
-
-    // Reserva espaço para o CSV e para o sistema mesmo em buscas muito grandes.
-    private static final class QueueOutput extends BufferedOutputStream {
-        private final Path file;
-        private long nextCheck;
-
-        QueueOutput(Path file) throws IOException {
-            super(Files.newOutputStream(file), 65536);
-            this.file = file;
-        }
-
-        @Override public synchronized void write(byte[] data, int off, int len) throws IOException {
-            if (nextCheck <= 0) {
-                if (Files.getFileStore(file).getUsableSpace() < (512L << 20))
-                    throw new IOException("Menos de 512 MiB livres para a fila em " + file.getParent());
-                nextCheck = 16L << 20;
-            }
-            super.write(data, off, len);
-            nextCheck -= len;
-        }
-    }
-
-    private final class Run implements AutoCloseable {
-        final DataInputStream input;
-        long remaining;
-        Pending head;
-
-        Run(Path file, long count) throws IOException {
-            input = new DataInputStream(new BufferedInputStream(Files.newInputStream(file, StandardOpenOption.DELETE_ON_CLOSE)));
-            remaining = count;
-            try {
-                head = Pending.read(input, edges);
-            } catch (IOException e) {
-                close();
-                throw e;
-            }
-        }
-
-        void advance() throws IOException {
-            remaining--;
-            head = remaining == 0 ? null : Pending.read(input, edges);
-        }
-
-        public void close() throws IOException { input.close(); }
-    }
-
-    public void close() throws IOException {
-        memory.clear();
-        IOException failure = null;
-        while (!runs.isEmpty()) {
-            try { runs.remove().close(); }
-            catch (IOException e) { failure = e; }
-        }
-        if (failure != null) throw failure;
     }
 }
 
